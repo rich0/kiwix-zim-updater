@@ -5,7 +5,7 @@
 # Copyright (C) 2023  jojo2357
 # SPDX-License-Identifier: GPL-2.0-only
 
-VER="3.4"
+VER="3.4.1"
 
 # This array will contain all of the local zims, with the file extension
 LocalZIMArray=()
@@ -88,9 +88,6 @@ master_scrape() {
     RawLibrary=$(grep -i '<link rel' < kiwix-index)
   fi
 
-  IFS=$'\n' read -r -d '' -a FileSizes < <(echo "$RawLibrary" | grep -ioP '(?<=length=")\d+(?=")')
-  unset IFS
-
   RawLinks=$(echo "$RawLibrary" | grep -ioP "(?<=href=\")[\w:\/\-.]+(?=\.meta4\")")
 
   BaseURL=$(echo "$RawLinks" | grep -ioP 'https?://[^/]+' | uniq)
@@ -108,21 +105,69 @@ master_scrape() {
     echo -e "${GREEN_REGULAR}    ✓ Using $BaseURL as base download directory for metadata"
   fi
 
-  hrefs=$(echo "$RawLibrary" | grep -ioP "(?<=href=\")[\w:\/\-.]+(?=\.meta4\")" | grep -ioP "$BaseURL\K.*")
+  # Build all parallel arrays from each catalog line in a single pass so indices
+  # stay aligned even when filenames use non-standard date suffixes (e.g. 2026-07a).
+  # Optional letter after YYYY-MM is accepted (YYYY-MM or YYYY-MMa).
+  # Pure bash parsing (no per-line grep) keeps this fast over thousands of entries.
+  FileSizes=()
+  RemoteFiles=()
+  Basenames=()
+  RemotePaths=()
+  RemoteCategory=()
 
-  IFS=$'\n' read -r -d '' -a RemoteFiles < <(echo "$hrefs" | grep -ioP "[^/]/\K[\w:\/\-.]+")
-  unset IFS
-  IFS=$'\n' read -r -d '' -a Basenames < <(echo "$hrefs" | grep -ioP "[^/]/\K[\w:\/\-.]+(?=\d{4}-\d{2}\.zim)")
-  unset IFS
-  IFS=$'\n' read -r -d '' -a RemotePaths < <(echo "$hrefs" | grep -ioP "^[\w:\/\-.]+")
-  unset IFS # distinct from above for processing speed reasons
-  IFS=$'\n' read -r -d '' -a RemoteCategory < <(echo "$hrefs" | grep -ioP "^[^/]+")
-  unset IFS
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" ]] && continue
+
+    # length="12345"
+    size="${line#*length=\"}"
+    [[ "$size" == "$line" ]] && continue
+    size="${size%%\"*}"
+    [[ "$size" =~ ^[0-9]+$ ]] || continue
+
+    # href="https://.../category/file.zim.meta4"
+    href="${line#*href=\"}"
+    [[ "$href" == "$line" ]] && continue
+    href="${href%%\"*}"
+    # Strip trailing .meta4
+    [[ "$href" == *.meta4 ]] || continue
+    href="${href%.meta4}"
+
+    # Require expected base URL prefix, then take path under /zim/
+    [[ "$href" == "$BaseURL"* ]] || continue
+    path="${href#"$BaseURL"}"
+    [[ -n "$path" && "$path" == */* ]] || continue
+
+    category="${path%%/*}"
+    file="${path##*/}"
+    [[ -n "$category" && -n "$file" ]] || continue
+
+    # Basename keeps the trailing '_' before the date (e.g. ifixit_en_all_).
+    # Accept optional letter re-release suffix on the month (2026-07a).
+    if [[ "$file" =~ ^(.*_)[0-9]{4}-[0-9]{2}[a-zA-Z]?\.zim$ ]]; then
+      base="${BASH_REMATCH[1]}"
+    else
+      # Skip unparseable names as a whole unit (do not append to any array).
+      continue
+    fi
+
+    FileSizes+=("$size")
+    RemoteFiles+=("$file")
+    Basenames+=("$base")
+    RemotePaths+=("$path")
+    RemoteCategory+=("$category")
+  done <<< "$RawLibrary"
 
   if [[ ${#RemoteFiles[@]} -eq 0 ]]; then
     echo -e "${RED_REGULAR}    ✗  Could not find any remote files, exiting${CLEAR}"
     echo "✗  Could not find any remote files, exiting" >> download.log
     exit 0
+  elif [[ ${#RemoteFiles[@]} -ne ${#Basenames[@]} || \
+          ${#RemoteFiles[@]} -ne ${#RemotePaths[@]} || \
+          ${#RemoteFiles[@]} -ne ${#RemoteCategory[@]} || \
+          ${#RemoteFiles[@]} -ne ${#FileSizes[@]} ]]; then
+    echo -e "${RED_REGULAR}    ✗  Remote catalog arrays misaligned (files=${#RemoteFiles[@]} basenames=${#Basenames[@]} paths=${#RemotePaths[@]} categories=${#RemoteCategory[@]} sizes=${#FileSizes[@]}). Exiting...${CLEAR}"
+    echo "✗  Remote catalog arrays misaligned" >> download.log
+    exit 1
   else
     echo -e "${GREEN_BOLD}    ✓ Found ${#RemoteFiles[@]} files online"
     echo "✓ Found ${#RemoteFiles[@]} files online" >> download.log
@@ -130,7 +175,7 @@ master_scrape() {
 
   # Housekeeping...
   unset RawLibrary
-  unset hrefs
+  unset RawLinks
 }
 
 # self_update - Script Self-Update Function
@@ -259,14 +304,14 @@ flags() {
 
   for index in "${!LocalZIMArray[@]}" ; do
     duplicated=0
-    myBasename=$(echo "${LocalZIMArray[$index]}" | grep -ioP "^.*(?=_\d{4}-\d{2}\.zim$)")
+    myBasename=$(echo "${LocalZIMArray[$index]}" | grep -ioP "^.*(?=_\d{4}-\d{2}[a-zA-Z]?\.zim$)")
     for scanIndex in "${!LocalZIMArray[@]}"; do
       if [[ -f "${ZIMPath}.~lock.${LocalZIMArray[$index]}" ]]; then
         if [[ $index -le $scanIndex ]] || [[ -f "${ZIMPath}.~lock.${LocalZIMArray[$scanIndex]}" ]]; then continue; fi
       else
         if [[ $index -ge $scanIndex ]] || [[ -f "${ZIMPath}.~lock.${LocalZIMArray[$scanIndex]}" ]]; then continue; fi
       fi
-      scanBasename=$(echo "${LocalZIMArray[$scanIndex]}" | grep -ioP "^.*(?=_\d{4}-\d{2}\.zim$)")
+      scanBasename=$(echo "${LocalZIMArray[$scanIndex]}" | grep -ioP "^.*(?=_\d{4}-\d{2}[a-zA-Z]?\.zim$)")
 
       if [[ "$myBasename" == "$scanBasename" ]]; then
         if [[ -f "${ZIMPath}.~lock.${LocalZIMArray[$index]}" ]]; then
@@ -305,7 +350,7 @@ flags() {
 
   for ((i = 0; i < ${#LocalZIMArray[@]}; i++)); do                                             # Loop through local ZIM(s).
     LocalZIMNameArray[$i]=$(basename "${LocalZIMArray[$i]}")                                   # Extract file name.
-    filename=$(basename "${LocalZIMArray[$i]}" | grep -ioP "[\w:\/\-.]+(?=\d{4}-\d{2}\.zim$)") # Extract file name.
+    filename=$(basename "${LocalZIMArray[$i]}" | grep -ioP "[\w:\/\-.]+(?=\d{4}-\d{2}[a-zA-Z]?\.zim$)") # Extract file name (date may include letter suffix e.g. 2026-07a).
     #        IFS='_' read -ra fields <<< "${LocalZIMNameArray[$i]}"; unset IFS  # Break the filename into fields delimited by the underscore '_'
 
     # Search MasterZIMArray for the current local ZIM to discover the online Root (directory) for the URL
@@ -509,13 +554,16 @@ for ((i = 0; i < ${#LocalZIMNameArray[@]}; i++)); do
 
   [[ -f "$ZIMPath$MatchingFileName.torrent" ]] && [[ ! -f "$ZIMPath$MatchingFileName" ]] && echo -e "${YELLOW_REGULAR}    Torrent already downloaded\n${GREEN_BOLD}    ✓ Online Version Found${CLEAR}\n" && LocalRequiresDownloadArray+=(0) && continue
 
-  MatchedDate="$(echo "$MatchingFileName" | grep -oP '\d{4}-\d{2}(?=\.zim$)')"
-  MatchedYear="$(echo "$MatchedDate" | grep -oP '\d{4}(?=-\d{2})')"
+  # Date suffix may include an optional letter re-release marker (e.g. 2026-07a).
+  MatchedDate="$(echo "$MatchingFileName" | grep -oP '\d{4}-\d{2}[a-zA-Z]?(?=\.zim$)')"
+  MatchedYear="$(echo "$MatchedDate" | grep -oP '^\d{4}')"
   MatchedMonth="$(echo "$MatchedDate" | grep -oP '(?<=\d{4}-)\d{2}')"
+  MatchedLetter="$(echo "$MatchedDate" | grep -oP '(?<=\d{4}-\d{2})[a-zA-Z]?' || true)"
 
-  LocalDate="$(echo "$FileName" | grep -oP '\d{4}-\d{2}(?=\.zim$)')"
-  LocalYear="$(echo "$LocalDate" | grep -oP '\d{4}(?=-\d{2})')"
+  LocalDate="$(echo "$FileName" | grep -oP '\d{4}-\d{2}[a-zA-Z]?(?=\.zim$)')"
+  LocalYear="$(echo "$LocalDate" | grep -oP '^\d{4}')"
   LocalMonth="$(echo "$LocalDate" | grep -oP '(?<=\d{4}-)\d{2}')"
+  LocalLetter="$(echo "$LocalDate" | grep -oP '(?<=\d{4}-\d{2})[a-zA-Z]?' || true)"
 
   FileTooSmall=0
   [[ $MIN_SIZE -gt 0 ]] && [[ $MatchingSize -lt $MIN_SIZE ]] && FileTooSmall=1
@@ -563,16 +611,21 @@ for ((i = 0; i < ${#LocalZIMNameArray[@]}; i++)); do
     else
       if [ $FileTooSmall -eq 1 ]; then
         LocalRequiresDownloadArray+=(0)
-        [[ $DEBUG -eq 0 ]] && echo -e "${GREEN_REGULAR}    ✓ Update skipped (minimum: $(numfmt --to=iec-i $MIN_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $(echo "$MatchingFileName" | grep -oP '\d{4}-\d{2}(?=\.zim$)')${CLEAR}"
-        [[ $DEBUG -eq 1 ]] && echo -e "${GREEN_REGULAR}    ✓ *** Simulated ***  Update skipped (minimum: $(numfmt --to=iec-i $MIN_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $(echo "$MatchingFileName" | grep -oP '\d{4}-\d{2}(?=\.zim$)')${CLEAR}"
+        [[ $DEBUG -eq 0 ]] && echo -e "${GREEN_REGULAR}    ✓ Update skipped (minimum: $(numfmt --to=iec-i $MIN_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
+        [[ $DEBUG -eq 1 ]] && echo -e "${GREEN_REGULAR}    ✓ *** Simulated ***  Update skipped (minimum: $(numfmt --to=iec-i $MIN_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
       elif [ $FileTooLarge -eq 1 ]; then
         LocalRequiresDownloadArray+=(0)
-        [[ $DEBUG -eq 0 ]] && echo -e "${GREEN_REGULAR}    ✓ Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $(echo "$MatchingFileName" | grep -oP '\d{4}-\d{2}(?=\.zim$)')${CLEAR}"
-        [[ $DEBUG -eq 1 ]] && echo -e "${GREEN_REGULAR}    ✓ *** Simulated ***  Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $(echo "$MatchingFileName" | grep -oP '\d{4}-\d{2}(?=\.zim$)')${CLEAR}"
+        [[ $DEBUG -eq 0 ]] && echo -e "${GREEN_REGULAR}    ✓ Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
+        [[ $DEBUG -eq 1 ]] && echo -e "${GREEN_REGULAR}    ✓ *** Simulated ***  Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
       elif [ "$MatchedYear" -lt "$LocalYear" ]; then
         LocalRequiresDownloadArray+=(0)
         echo "    ✗ No new update"
-      elif [ "$MatchedYear" -eq "$LocalYear" ] && [ "$MatchedMonth" -le "$LocalMonth" ]; then
+      elif [ "$MatchedYear" -eq "$LocalYear" ] && [ "$MatchedMonth" -lt "$LocalMonth" ]; then
+        LocalRequiresDownloadArray+=(0)
+        echo "    ✗ No new update"
+      elif [ "$MatchedYear" -eq "$LocalYear" ] && [ "$MatchedMonth" -eq "$LocalMonth" ] && [[ ! "$MatchedLetter" > "$LocalLetter" ]]; then
+        # Same year/month: only treat as newer when remote has a greater letter suffix
+        # (empty < a < b). Equal or older letter => no update.
         LocalRequiresDownloadArray+=(0)
         echo "    ✗ No new update"
       else

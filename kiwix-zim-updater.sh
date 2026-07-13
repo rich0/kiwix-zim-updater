@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 
 # Kiwix-Zim-Updater. A script to update your kiwix library
-# Copyright (C) 2022  DocDrydenn
-# Copyright (C) 2023  jojo2357
+# Copyright (C) 2022      DocDrydenn
+# Copyright (C) 2023-2026 jojo2357
 # SPDX-License-Identifier: GPL-2.0-only
 
-VER="3.4.1"
+VER="3.5.1"
 
 # This array will contain all of the local zims, with the file extension
 LocalZIMArray=()
@@ -60,6 +60,15 @@ BLUE_REGULAR="\033[0;34m"
 BLUE_BOLD="\033[1;34m"
 CLEAR="\033[0m"
 
+# Shared PCRE fragments for ZIM date suffixes.
+# Month may include 0–2 letter re-release markers (e.g. 07, 07a, 07ab).
+MONTH_REGEX="\d{2}[a-zA-Z]{0,2}"
+YEAR_REGEX="\d{4}"
+END_ANCHOR_REGEX="\.zim"
+COMPLETE_ENDING_REGEX="$YEAR_REGEX-$MONTH_REGEX$END_ANCHOR_REGEX"
+# Bash ERE equivalent of COMPLETE_ENDING_REGEX (bash [[ =~ ]] is not PCRE).
+COMPLETE_ENDING_BASH="[0-9]{4}-[0-9]{2}[a-zA-Z]{0,2}\\.zim"
+
 # This will ask the api what files it has to offer and store them in arrays
 master_scrape() {
   unset RemoteFiles
@@ -105,10 +114,10 @@ master_scrape() {
     echo -e "${GREEN_REGULAR}    ✓ Using $BaseURL as base download directory for metadata"
   fi
 
-  # Build all parallel arrays from each catalog line in a single pass so indices
-  # stay aligned even when filenames use non-standard date suffixes (e.g. 2026-07a).
-  # Optional letter after YYYY-MM is accepted (YYYY-MM or YYYY-MMa).
-  # Pure bash parsing (no per-line grep) keeps this fast over thousands of entries.
+  # Build all parallel arrays (including FileSizes) in a single pass so indices
+  # stay aligned. Independent greps + pre-filter alone can leave FileSizes
+  # skewed when any entry is dropped. Unparseable names are skipped as a unit.
+  # Pure bash parsing keeps this fast over thousands of entries.
   FileSizes=()
   RemoteFiles=()
   Basenames=()
@@ -142,8 +151,8 @@ master_scrape() {
     [[ -n "$category" && -n "$file" ]] || continue
 
     # Basename keeps the trailing '_' before the date (e.g. ifixit_en_all_).
-    # Accept optional letter re-release suffix on the month (2026-07a).
-    if [[ "$file" =~ ^(.*_)[0-9]{4}-[0-9]{2}[a-zA-Z]?\.zim$ ]]; then
+    # Accept 0–2 letter re-release markers on the month (2026-07, 2026-07a, 2026-07ab).
+    if [[ "$file" =~ ^(.*_)${COMPLETE_ENDING_BASH}$ ]]; then
       base="${BASH_REMATCH[1]}"
     else
       # Skip unparseable names as a whole unit (do not append to any array).
@@ -304,14 +313,20 @@ flags() {
 
   for index in "${!LocalZIMArray[@]}" ; do
     duplicated=0
-    myBasename=$(echo "${LocalZIMArray[$index]}" | grep -ioP "^.*(?=_\d{4}-\d{2}[a-zA-Z]?\.zim$)")
+    myBasename=$(echo "${LocalZIMArray[$index]}" | grep -ioP "^.*(?=_$COMPLETE_ENDING_REGEX$)")
+
+    # Sorting cannot reliably sort the month string so we need to check it to be sure
+    MyDate="$(echo "${LocalZIMArray[$index]}" | grep -oP "$YEAR_REGEX-$MONTH_REGEX(?=$END_ANCHOR_REGEX$)")"
+    MyYear="$(echo "$MyDate" | grep -oP "$YEAR_REGEX(?=-$MONTH_REGEX)")"
+    MyMonth="$(echo "$MyDate" | grep -oP "(?<=$YEAR_REGEX-)$MONTH_REGEX")"
+
     for scanIndex in "${!LocalZIMArray[@]}"; do
       if [[ -f "${ZIMPath}.~lock.${LocalZIMArray[$index]}" ]]; then
         if [[ $index -le $scanIndex ]] || [[ -f "${ZIMPath}.~lock.${LocalZIMArray[$scanIndex]}" ]]; then continue; fi
       else
         if [[ $index -ge $scanIndex ]] || [[ -f "${ZIMPath}.~lock.${LocalZIMArray[$scanIndex]}" ]]; then continue; fi
       fi
-      scanBasename=$(echo "${LocalZIMArray[$scanIndex]}" | grep -ioP "^.*(?=_\d{4}-\d{2}[a-zA-Z]?\.zim$)")
+      scanBasename=$(echo "${LocalZIMArray[$scanIndex]}" | grep -ioP "^.*(?=_$COMPLETE_ENDING_REGEX$)")
 
       if [[ "$myBasename" == "$scanBasename" ]]; then
         if [[ -f "${ZIMPath}.~lock.${LocalZIMArray[$index]}" ]]; then
@@ -319,6 +334,21 @@ flags() {
         elif [[ -f "${ZIMPath}${LocalZIMArray[$index]}.torrent" ]]; then
           echo "Disregarding ${LocalZIMArray[$index]} because new torrent exists ${LocalZIMArray[$scanIndex]}" >> download.log
         else
+          ScanDate="$(echo "${LocalZIMArray[$scanIndex]}" | grep -oP "$YEAR_REGEX-$MONTH_REGEX(?=$END_ANCHOR_REGEX$)")"
+          ScanYear="$(echo "$ScanDate" | grep -oP "$YEAR_REGEX(?=-$MONTH_REGEX)")"
+          ScanMonth="$(echo "$ScanDate" | grep -oP "(?<=$YEAR_REGEX-)$MONTH_REGEX")"
+
+          # this file is not shadowed if it is newer
+          if [[ $MyYear > $ScanYear ]]; then
+            echo "Disregarding ${LocalZIMArray[$scanIndex]} because it is shadowed by ${LocalZIMArray[$index]}" >> download.log
+            duplicated=2
+            break
+          elif [[ $MyYear == $ScanYear ]] && [[ $MyMonth > $ScanMonth ]]; then
+            echo "Disregarding ${LocalZIMArray[$scanIndex]} because it is shadowed by ${LocalZIMArray[$index]}" >> download.log
+            duplicated=2
+            break
+          fi
+
           echo "Disregarding ${LocalZIMArray[$index]} because it is shadowed by ${LocalZIMArray[$scanIndex]}" >> download.log
         fi
         duplicated=1
@@ -326,6 +356,7 @@ flags() {
       fi
     done
     [[ $duplicated -eq 1 ]] && unset -v 'LocalZIMArray[$index]'
+    [[ $duplicated -eq 2 ]] && unset -v 'LocalZIMArray[$scanIndex]'
   done
   LocalZIMArray=("${LocalZIMArray[@]}")
 
@@ -350,7 +381,7 @@ flags() {
 
   for ((i = 0; i < ${#LocalZIMArray[@]}; i++)); do                                             # Loop through local ZIM(s).
     LocalZIMNameArray[$i]=$(basename "${LocalZIMArray[$i]}")                                   # Extract file name.
-    filename=$(basename "${LocalZIMArray[$i]}" | grep -ioP "[\w:\/\-.]+(?=\d{4}-\d{2}[a-zA-Z]?\.zim$)") # Extract file name (date may include letter suffix e.g. 2026-07a).
+    filename=$(basename "${LocalZIMArray[$i]}" | grep -ioP "[\w:\/\-.]+(?=$COMPLETE_ENDING_REGEX$)") # Extract file name (date may include 0–2 letter suffix e.g. 2026-07a / 2026-07ab).
     #        IFS='_' read -ra fields <<< "${LocalZIMNameArray[$i]}"; unset IFS  # Break the filename into fields delimited by the underscore '_'
 
     # Search MasterZIMArray for the current local ZIM to discover the online Root (directory) for the URL
@@ -554,16 +585,15 @@ for ((i = 0; i < ${#LocalZIMNameArray[@]}; i++)); do
 
   [[ -f "$ZIMPath$MatchingFileName.torrent" ]] && [[ ! -f "$ZIMPath$MatchingFileName" ]] && echo -e "${YELLOW_REGULAR}    Torrent already downloaded\n${GREEN_BOLD}    ✓ Online Version Found${CLEAR}\n" && LocalRequiresDownloadArray+=(0) && continue
 
-  # Date suffix may include an optional letter re-release marker (e.g. 2026-07a).
-  MatchedDate="$(echo "$MatchingFileName" | grep -oP '\d{4}-\d{2}[a-zA-Z]?(?=\.zim$)')"
-  MatchedYear="$(echo "$MatchedDate" | grep -oP '^\d{4}')"
-  MatchedMonth="$(echo "$MatchedDate" | grep -oP '(?<=\d{4}-)\d{2}')"
-  MatchedLetter="$(echo "$MatchedDate" | grep -oP '(?<=\d{4}-\d{2})[a-zA-Z]?' || true)"
+  # Date suffix may include 0–2 letter re-release markers (e.g. 2026-07, 2026-07a, 2026-07ab).
+  # Month field keeps any letters so string compare orders 07 < 07a < 07ab < 08.
+  MatchedDate="$(echo "$MatchingFileName" | grep -oP "$YEAR_REGEX-$MONTH_REGEX(?=$END_ANCHOR_REGEX$)")"
+  MatchedYear="$(echo "$MatchedDate" | grep -oP "$YEAR_REGEX(?=-$MONTH_REGEX)")"
+  MatchedMonth="$(echo "$MatchedDate" | grep -oP "(?<=$YEAR_REGEX-)$MONTH_REGEX")"
 
-  LocalDate="$(echo "$FileName" | grep -oP '\d{4}-\d{2}[a-zA-Z]?(?=\.zim$)')"
-  LocalYear="$(echo "$LocalDate" | grep -oP '^\d{4}')"
-  LocalMonth="$(echo "$LocalDate" | grep -oP '(?<=\d{4}-)\d{2}')"
-  LocalLetter="$(echo "$LocalDate" | grep -oP '(?<=\d{4}-\d{2})[a-zA-Z]?' || true)"
+  LocalDate="$(echo "$FileName" | grep -oP "$YEAR_REGEX-$MONTH_REGEX(?=$END_ANCHOR_REGEX$)")"
+  LocalYear="$(echo "$LocalDate" | grep -oP "$YEAR_REGEX(?=-$MONTH_REGEX)")"
+  LocalMonth="$(echo "$LocalDate" | grep -oP "(?<=$YEAR_REGEX-)$MONTH_REGEX")"
 
   FileTooSmall=0
   [[ $MIN_SIZE -gt 0 ]] && [[ $MatchingSize -lt $MIN_SIZE ]] && FileTooSmall=1
@@ -617,15 +647,11 @@ for ((i = 0; i < ${#LocalZIMNameArray[@]}; i++)); do
         LocalRequiresDownloadArray+=(0)
         [[ $DEBUG -eq 0 ]] && echo -e "${GREEN_REGULAR}    ✓ Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
         [[ $DEBUG -eq 1 ]] && echo -e "${GREEN_REGULAR}    ✓ *** Simulated ***  Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
-      elif [ "$MatchedYear" -lt "$LocalYear" ]; then
+      elif [[ $MatchedYear < $LocalYear ]]; then
         LocalRequiresDownloadArray+=(0)
         echo "    ✗ No new update"
-      elif [ "$MatchedYear" -eq "$LocalYear" ] && [ "$MatchedMonth" -lt "$LocalMonth" ]; then
-        LocalRequiresDownloadArray+=(0)
-        echo "    ✗ No new update"
-      elif [ "$MatchedYear" -eq "$LocalYear" ] && [ "$MatchedMonth" -eq "$LocalMonth" ] && [[ ! "$MatchedLetter" > "$LocalLetter" ]]; then
-        # Same year/month: only treat as newer when remote has a greater letter suffix
-        # (empty < a < b). Equal or older letter => no update.
+      elif [[ $MatchedYear == $LocalYear ]] && ( [[ $MatchedMonth < $LocalMonth ]] || [[ $MatchedMonth == $LocalMonth ]] ); then
+        # String compare on month+letters: equal or older remote => no update.
         LocalRequiresDownloadArray+=(0)
         echo "    ✗ No new update"
       else

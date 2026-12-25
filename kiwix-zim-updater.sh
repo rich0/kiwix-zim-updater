@@ -5,7 +5,7 @@
 # Copyright (C) 2023-2026 jojo2357
 # SPDX-License-Identifier: GPL-2.0-only
 
-VER="3.5"
+VER="3.5.2"
 
 # This array will contain all of the local zims, with the file extension
 LocalZIMArray=()
@@ -60,11 +60,22 @@ BLUE_REGULAR="\033[0;34m"
 BLUE_BOLD="\033[1;34m"
 CLEAR="\033[0m"
 
-MONTH_REGEX="\d{2}[a-z]?"
+# Month may include 0–2 letter re-release markers (e.g. 07, 07a, 07ab).
+MONTH_REGEX="\d{2}[a-zA-Z]{0,2}"
 YEAR_REGEX="\d{4}"
 END_ANCHOR_REGEX="\.zim"
 
 COMPLETE_ENDING_REGEX="$YEAR_REGEX-$MONTH_REGEX$END_ANCHOR_REGEX"
+
+# Catalog acquisition hrefs used to end in .zim.meta4 and now end in .zim.
+# Match either form so a one-day kiwix-index cache can mix both shapes.
+CATALOG_HREF_REGEX='[\w:\/\-.]+\.zim(\.meta4)?'
+
+# Extract acquisition hrefs and strip a trailing .meta4 when present.
+# The rest of the scraper expects URLs and paths that end in .zim.
+extract_catalog_hrefs() {
+  grep -ioP "(?<=href=\")${CATALOG_HREF_REGEX}(?=\")" | sed 's/\.meta4$//'
+}
 
 # This will ask the api what files it has to offer and store them in arrays
 master_scrape() {
@@ -102,7 +113,7 @@ master_scrape() {
   ValidLibrary="$RawLibrary"
   # ensure that every line matches every regex
   ValidLibrary="$(echo "$ValidLibrary" | grep -iP '(?<=length=")\d+(?=")')"
-  ValidLibrary="$(echo "$ValidLibrary" | grep -iP "(?<=href=\")[\w:\/\-.]+(?=\.meta4\")")"
+  ValidLibrary="$(echo "$ValidLibrary" | grep -iP "(?<=href=\")${CATALOG_HREF_REGEX}(?=\")")"
   # we have to add extra here so that we dont have to change the regexes
   ValidLibrary="$(echo "$ValidLibrary" | grep -iP "href=\"https?://[^/]+$REMOTE_FILE_REGEX")"
   ValidLibrary="$(echo "$ValidLibrary" | grep -iP "href=\"https?://[^/]+$BASE_REGEX")"
@@ -113,7 +124,7 @@ master_scrape() {
   IFS=$'\n' read -r -d '' -a FileSizes < <(echo "$ValidLibrary" | grep -ioP '(?<=length=")\d+(?=")')
   unset IFS
 
-  RawLinks=$(echo "$ValidLibrary" | grep -ioP "(?<=href=\")[\w:\/\-.]+(?=\.meta4\")")
+  RawLinks=$(echo "$ValidLibrary" | extract_catalog_hrefs)
 
   BaseURL=$(echo "$RawLinks" | grep -ioP 'https?://[^/]+' | uniq)
 
@@ -130,7 +141,7 @@ master_scrape() {
     echo -e "${GREEN_REGULAR}    ✓ Using $BaseURL as base download directory for metadata"
   fi
 
-  hrefs=$(echo "$ValidLibrary" | grep -ioP "(?<=href=\")[\w:\/\-.]+(?=\.meta4\")" | grep -ioP "$BaseURL\K.*")
+  hrefs=$(echo "$ValidLibrary" | extract_catalog_hrefs | grep -ioP "$BaseURL\K.*")
 
   IFS=$'\n' read -r -d '' -a RemoteFiles < <(echo "$hrefs" | grep -ioP "$REMOTE_FILE_REGEX")
   unset IFS
@@ -150,13 +161,13 @@ master_scrape() {
     echo "✓ Found ${#RemoteFiles[@]} files online" >> download.log
   fi
 
-  if [[ ${#RemoteFiles[@]} -ne ${#RemoteFiles[@]} ]] || \
-    [[ ${#RemoteFiles[@]} -ne ${#Basenames[@]} ]] || \
+  if [[ ${#RemoteFiles[@]} -ne ${#Basenames[@]} ]] || \
     [[ ${#RemoteFiles[@]} -ne ${#RemotePaths[@]} ]] || \
     [[ ${#RemoteFiles[@]} -ne ${#RemoteCategory[@]} ]] || \
     [[ ${#RemoteFiles[@]} -ne ${#FileSizes[@]} ]] ; then
     echo -e "${RED_BOLD}CRITICAL ERROR!${CLEAR}"
-    echo -e "${RED}Parsed array lengths did not match. Aborting to prevent data loss${CLEAR}"
+    echo -e "${RED_REGULAR}Parsed array lengths did not match. Aborting to prevent data loss${CLEAR}"
+    echo -e "${RED_REGULAR}files=${#RemoteFiles[@]} basenames=${#Basenames[@]} paths=${#RemotePaths[@]} categories=${#RemoteCategory[@]} sizes=${#FileSizes[@]}${CLEAR}"
     exit 99
   fi
 
@@ -619,12 +630,12 @@ for ((i = 0; i < ${#LocalZIMNameArray[@]}; i++)); do
     else
       if [ $FileTooSmall -eq 1 ]; then
         LocalRequiresDownloadArray+=(0)
-        [[ $DEBUG -eq 0 ]] && echo -e "${GREEN_REGULAR}    ✓ Update skipped (minimum: $(numfmt --to=iec-i $MIN_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $(echo "$MatchingFileName" | grep -oP "$YEAR_REGEX-$MONTH_REGEX(?=$END_ANCHOR_REGEX$)")${CLEAR}"
-        [[ $DEBUG -eq 1 ]] && echo -e "${GREEN_REGULAR}    ✓ *** Simulated ***  Update skipped (minimum: $(numfmt --to=iec-i $MIN_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $(echo "$MatchingFileName" | grep -oP "$YEAR_REGEX-$MONTH_REGEX(?=$END_ANCHOR_REGEX$)")${CLEAR}"
+        [[ $DEBUG -eq 0 ]] && echo -e "${GREEN_REGULAR}    ✓ Update skipped (minimum: $(numfmt --to=iec-i $MIN_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
+        [[ $DEBUG -eq 1 ]] && echo -e "${GREEN_REGULAR}    ✓ *** Simulated ***  Update skipped (minimum: $(numfmt --to=iec-i $MIN_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
       elif [ $FileTooLarge -eq 1 ]; then
         LocalRequiresDownloadArray+=(0)
-        [[ $DEBUG -eq 0 ]] && echo -e "${GREEN_REGULAR}    ✓ Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $(echo "$MatchingFileName" | grep -oP "$YEAR_REGEX-$MONTH_REGEX(?=$END_ANCHOR_REGEX$)")${CLEAR}"
-        [[ $DEBUG -eq 1 ]] && echo -e "${GREEN_REGULAR}    ✓ *** Simulated ***  Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $(echo "$MatchingFileName" | grep -oP "$YEAR_REGEX-$MONTH_REGEX(?=$END_ANCHOR_REGEX$)")${CLEAR}"
+        [[ $DEBUG -eq 0 ]] && echo -e "${GREEN_REGULAR}    ✓ Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
+        [[ $DEBUG -eq 1 ]] && echo -e "${GREEN_REGULAR}    ✓ *** Simulated ***  Update skipped (maximum: $(numfmt --to=iec-i $MAX_SIZE), download size: $(numfmt --to=iec-i "$MatchingSize")). New version: $MatchedDate${CLEAR}"
       elif [[ $MatchedYear < $LocalYear ]]; then
         LocalRequiresDownloadArray+=(0)
         echo "    ✗ No new update"
